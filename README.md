@@ -2,7 +2,7 @@
 
 Outlier runs open AI models on your own computer. Nano and Lite are free.
 
-**Outlier Pro: 50% off, only $19.50 until December 24, then 33% off, only $26.13 until January 31.** [See Pro](https://outlier.host/pricing/?utm_source=github)
+**Outlier Pro: 27% off, only $28.47 until January 31.** [See Pro](https://outlier.host/pricing/?utm_source=github)
 
 **Stable link (never changes):** https://outlier.host/download/?utm_source=github always
 has the newest build.
