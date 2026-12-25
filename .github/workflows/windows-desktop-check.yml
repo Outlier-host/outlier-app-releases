@@ -1,6 +1,7 @@
 # The last check of an Outlier Windows installer on a real Windows desktop: the app as a buyer installs it.
 #   update: the released version is installed, used, and updated to the new one; the price, the Buy button and a made-up key are checked.
 #   fresh:  the new version is installed on a clean machine and used.
+#   paid:   someone who already turned on Pro in the released version gets the new one: Pro and every chat must still be there.
 # Manual only. The installer and the check's own files come from a DRAFT release of this repo, and each must match the sha256 it is
 # dispatched with before anything runs. Results go back into that draft. A check that could not run is a failure, never a pass.
 # Only the two steps that read and write the draft get the token. No key, no buyer data; no checkout is opened.
@@ -40,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        walk: [update, fresh]
+        walk: [update, fresh, paid]
     runs-on: windows-latest
     timeout-minutes: 300
     defaults:
@@ -90,6 +91,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          token: ''
 
       - name: Install the check's two packages
         run: |
