@@ -1,0 +1,123 @@
+# An older released Outlier for Windows gets a new version, on a clean machine: by hand, with every page of the setup on the screen,
+# or by itself while somebody is working.
+# Manual only. The check's own files and the new setup come from a DRAFT release of this repo and must match the sha256 they are dispatched with.
+# Results go back into that draft. Only the two steps that read and write the draft get the token. No key, no buyer data, no shop.
+name: windows-over-old-check
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "The draft release holding the check"
+        required: true
+      check_sha256:
+        description: "The sha256 of the check's own zip"
+        required: true
+      old_version:
+        description: "The older released version"
+        required: true
+      old_sha256:
+        description: "That installer's sha256"
+        required: true
+      version:
+        description: "The new version, whose setup is in the draft"
+        required: true
+      sha256:
+        description: "The new setup's sha256"
+        required: true
+      walks:
+        description: "Which walks, as a list"
+        required: true
+        default: '["by-hand"]'
+
+permissions:
+  contents: write   # a draft release can only be read with this; the results are added to the same draft
+
+concurrency:
+  group: windows-over-old-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        walk: ${{ fromJSON(inputs.walks) }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DRAFT: ${{ inputs.draft }}
+      CHECK_SHA: ${{ inputs.check_sha256 }}
+      OLD_VERSION: ${{ inputs.old_version }}
+      OLD_SHA: ${{ inputs.old_sha256 }}
+      VERSION: ${{ inputs.version }}
+      NEW_SHA: ${{ inputs.sha256 }}
+      WALK: ${{ matrix.walk }}
+    steps:
+      - name: Check what this run was given
+        run: |
+          if ($env:DRAFT -notmatch '^windows-check-[\d.]+$') { throw "Bad draft name." }
+          foreach ($v in $env:VERSION, $env:OLD_VERSION) { if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Bad version." } }
+          if ($env:WALK -notmatch '^[a-z-]{3,20}$') { throw "Bad walk." }
+          foreach ($s in $env:CHECK_SHA, $env:OLD_SHA, $env:NEW_SHA) { if ($s -notmatch '^[0-9a-f]{64}$') { throw "Bad sha256." } }
+
+      - name: Fetch both installers and the check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $in = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'in')
+          gh release view $env:DRAFT -R $env:GITHUB_REPOSITORY --json isDraft --jq .isDraft | Tee-Object -Variable draft
+          if ($LASTEXITCODE -ne 0 -or $draft -ne 'true') { throw "That release is not a draft." }
+          gh release download $env:DRAFT -R $env:GITHUB_REPOSITORY -D $in -p 'hand-feed.zip' -p "Outlier_$($env:VERSION)_x64-setup.exe*"
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch the check and the new setup." }
+          gh release download "v$($env:OLD_VERSION)" -R $env:GITHUB_REPOSITORY -D $in -p "Outlier_$($env:OLD_VERSION)_x64-setup.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch the released installer." }
+
+      - name: Compare the files with their sha256
+        run: |
+          $in = Join-Path $env:RUNNER_TEMP 'in'
+          $want = @{ 'hand-feed.zip' = $env:CHECK_SHA; "Outlier_$($env:VERSION)_x64-setup.exe" = $env:NEW_SHA; "Outlier_$($env:OLD_VERSION)_x64-setup.exe" = $env:OLD_SHA }
+          foreach ($name in $want.Keys) {
+            $got = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $in $name)).Hash
+            if ($got -ne $want[$name]) { throw "$name has another sha256: $got" }
+            Write-Host "ok $got $name"
+          }
+          Expand-Archive (Join-Path $in 'hand-feed.zip') (Join-Path $env:RUNNER_TEMP 'check')
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          token: ''
+
+      - name: Install the check's one package
+        run: |
+          python -m pip install --quiet "pillow==13.0.0"
+          if ($LASTEXITCODE -ne 0) { throw "pip install failed." }
+
+      - name: Walk
+        id: walk
+        timeout-minutes: 100
+        env:
+          OUTLIER_THROWAWAY_MACHINE: 'yes'
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'out'
+          New-Item -ItemType Directory $out | Out-Null
+          $in = Join-Path $env:RUNNER_TEMP 'in'
+          $old = Join-Path $in "Outlier_$($env:OLD_VERSION)_x64-setup.exe"
+          $new = Join-Path $in "Outlier_$($env:VERSION)_x64-setup.exe"
+          python (Join-Path $env:RUNNER_TEMP 'check\hand_feed_walk.py') --walk $env:WALK --old $old --old-version $env:OLD_VERSION --old-sha $env:OLD_SHA --new $new --new-version $env:VERSION --new-sha $env:NEW_SHA --sig "$new.sig" --out $out *> (Join-Path $out 'printed.log')
+          if ($LASTEXITCODE -ne 0) { throw "The $($env:WALK) check did not pass." }
+          Write-Host "PASS $($env:WALK)"
+
+      - name: Put the results into the draft
+        if: ${{ !cancelled() && steps.walk.outcome != 'skipped' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "over-old-$($env:WALK)-$($env:GITHUB_RUN_ID).zip"
+          Compress-Archive -Path (Join-Path $env:RUNNER_TEMP 'out') -DestinationPath $zip
+          gh release upload $env:DRAFT $zip -R $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw "Could not store the results." }
