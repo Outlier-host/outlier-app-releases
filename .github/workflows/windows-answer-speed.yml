@@ -1,0 +1,242 @@
+# How long an answer takes in the released Outlier for Windows on a computer without a graphics card.
+# Manual only. It installs the public version, lets the app fetch its model, and times questions about a lease this file makes up.
+# No key, no buyer data, no checkout. Only the last step gets the token: it adds the file of times to a draft release of this repo.
+name: windows-answer-speed
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "A released version, e.g. 1.11.1038"
+        required: true
+      sha256:
+        description: "Its Windows installer's sha256"
+        required: true
+      model:
+        description: "auto = the model the app suggests on this computer"
+        required: true
+        type: choice
+        options: [auto, nano, lite]
+        default: auto
+      draft:
+        description: "The draft release the times go into, e.g. windows-speed-1.11.1038"
+        required: true
+
+permissions:
+  contents: write   # a draft release can only be read and added to with this
+
+concurrency:
+  group: windows-answer-speed
+  cancel-in-progress: false
+
+jobs:
+  speed:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      VERSION: ${{ inputs.version }}
+      SHA: ${{ inputs.sha256 }}
+      MODEL: ${{ inputs.model }}
+    steps:
+      - name: Fetch the released installer
+        shell: pwsh
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$') { throw "Bad version." }
+          if ($env:SHA -notmatch '^[0-9a-f]{64}$') { throw "Bad sha256." }
+          $in = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'in')
+          $name = "Outlier_$($env:VERSION)_x64-setup.exe"
+          Invoke-WebRequest -Uri "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/v$($env:VERSION)/$name" -OutFile (Join-Path $in $name)
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Free
+
+      - name: Install it, get the model, time the answers
+        shell: pwsh
+        run: |
+          $Installer = Join-Path $env:RUNNER_TEMP "in/Outlier_$($env:VERSION)_x64-setup.exe"
+          $Sha256 = $env:SHA; $Version = $env:VERSION; $Model = $env:MODEL
+          $Report = Join-Path $env:RUNNER_TEMP 'times.txt'
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Net.Http
+          $Url = 'http://127.0.0.1:8766'
+          $Key = ''
+          $Plain = New-Object System.Text.UTF8Encoding($false)
+          $Us = [Globalization.CultureInfo]::InvariantCulture
+          $Handler = New-Object System.Net.Http.HttpClientHandler
+          $Handler.UseProxy = $false
+          $Client = New-Object System.Net.Http.HttpClient($Handler)
+          $Client.Timeout = [TimeSpan]::FromMinutes(40)
+
+          function Say([string]$Line) {
+              [IO.File]::AppendAllText($Report, "$Line`r`n", $Plain)
+          }
+
+          function Get-Installed {
+              $Found = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+                  Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -eq 'Outlier' })
+              if ($Found.Count -ne 1) { throw "Expected one Outlier on this computer, found $($Found.Count)." }
+              return $Found[0]
+          }
+
+          # An update during the run would change the version being timed.
+          function Assert-Version {
+              $Now = (Get-Installed).DisplayVersion
+              if ($Now -ne $Version) { throw "This is version $Now, not $Version. Nothing after this line counts." }
+          }
+
+          function New-Ask([string]$Method, [string]$Path) {
+              $Ask = New-Object System.Net.Http.HttpRequestMessage((New-Object System.Net.Http.HttpMethod($Method)), "$Url$Path")
+              if ($Key) { $Ask.Headers.Add('X-Outlier-Token', $Key) }
+              return $Ask
+          }
+
+          function Send-Engine([string]$Method, [string]$Path) {
+              $Got = $Client.SendAsync((New-Ask $Method $Path)).GetAwaiter().GetResult()
+              $Text = $Got.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+              if (-not $Got.IsSuccessStatusCode) { throw "$Method $Path answered $([int]$Got.StatusCode)." }
+              return $Text | ConvertFrom-Json
+          }
+
+          function New-Lease([int]$Most, [int]$Seed) {
+              $Dice = New-Object Random($Seed)
+              $On = 'Parking', 'Signs', 'Insurance', 'Repairs', 'Access', 'Noise', 'Storage', 'Keys', 'Lighting', 'Cleaning'
+              $Out = New-Object Text.StringBuilder
+              $N = 0
+              $Rent = $false
+              while ($Out.Length -lt $Most) {
+                  $T = $On[$Dice.Next($On.Count)]
+                  $D = $Dice.Next(5, 45)
+                  $M = $Dice.Next(100, 1000)
+                  $N++
+                  [void]$Out.Append("Section $N. $T`nThe Tenant shall keep the $($T.ToLower()) arrangements for the Premises in good order and shall, within $D days after a written request, give the Landlord reasonable evidence that it has done so. Any contractor engaged for this work shall carry cover of at least `$$M,000 before work starts.`n")
+                  if (-not $Rent -and $Out.Length -gt $Most / 2) {
+                      $N++
+                      $Rent = $true
+                      [void]$Out.Append("Section $N. Rent`nThe Tenant pays rent of `$$(4000 + $Seed) a month on the first day of each month.`n")
+                  }
+              }
+              return $Out.ToString().Substring(0, $Most)
+          }
+
+          # $Then: ask this second question about the same file straight afterwards, the way a person does.
+          function Test-Answer([string]$Name, [int]$Size, [int]$Seed, [string]$Then = '') {
+              $Lease = "[FILE: lease.txt]`n$(New-Lease $Size $Seed)`n[/FILE]`n`nHow much is the rent?"
+              $Said = Measure-Answer $Name $Lease @() ([string](4000 + $Seed))
+              if ($Then -and $Said) {
+                  $Past = @(@{ role = 'user'; content = $Lease }, @{ role = 'assistant'; content = $Said })
+                  [void](Measure-Answer '  the next question about it' $Then $Past 'first|1st')
+              }
+          }
+
+          function Measure-Answer([string]$Name, [string]$Message, [object[]]$Past, [string]$Want) {
+              Assert-Version
+              $Body = @{
+                  message = $Message; model = $Model; history = $Past; max_tokens = 1024; search_enabled = $false; incognito = $true
+                  system_prompt = 'Answer only from the file, in one or two sentences.'
+              } | ConvertTo-Json -Compress -Depth 5
+              $Ask = New-Ask 'POST' '/chat'
+              $Ask.Content = New-Object System.Net.Http.StringContent($Body, $Plain, 'application/json')
+              $Clock = [Diagnostics.Stopwatch]::StartNew()
+              $First = $null
+              $Words = ''
+              $Bad = ''
+              $Got = $Client.SendAsync($Ask, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+              if (-not $Got.IsSuccessStatusCode) { Say ('{0,-38} no answer ({1})' -f $Name, [int]$Got.StatusCode); return }
+              $Reader = New-Object IO.StreamReader($Got.Content.ReadAsStreamAsync().GetAwaiter().GetResult(), $Plain)
+              while ($null -ne ($Line = $Reader.ReadLine())) {
+                  if ($Line -notmatch '^data:\s*(\{.*)') { continue }
+                  try { $E = $Matches[1] | ConvertFrom-Json } catch { continue }
+                  $W = ''
+                  if ($E.PSObject.Properties['token']) { $W = [string]$E.token } elseif ($E.PSObject.Properties['text']) { $W = [string]$E.text }
+                  foreach ($Sign in 'error', 'aborted', 'rss_abort') { if ($E.PSObject.Properties[$Sign] -and $E.$Sign) { $Bad = $Sign } }
+                  if ($null -eq $First -and $W.Trim()) { $First = $Clock.Elapsed.TotalSeconds }
+                  $Words += $W
+              }
+              $Took = $Clock.Elapsed.TotalSeconds
+              $Reader.Dispose()
+              if ($null -eq $First) { Say ('{0,-38} no answer {1}' -f $Name, $Bad); return }
+              $Flat = $Words -replace '\s+', ' '
+              if ($Bad) { $Mark = "cut short ($Bad)" }
+              elseif (($Flat -replace ',', '') -match $Want) { $Mark = 'right' }
+              else { $Mark = 'check: ' + $Flat.Substring(0, [Math]::Min(80, $Flat.Length)) }
+              Say ([string]::Format($Us, '{0,-38} first word {1,6:0.0} s   finished {2,6:0.0} s   {3}', $Name, $First, $Took, $Mark))
+              return $Words
+          }
+
+          try {
+              $Hash = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash
+              if ($Hash -ne $Sha256) { throw "This is not the installer that was built. Its sha256 is $Hash." }
+
+              # Updates off before the app is opened for the first time.
+              $Folder = Join-Path $env:USERPROFILE '.outlier'
+              [void](New-Item -ItemType Directory -Force -Path $Folder)
+              [IO.File]::WriteAllText((Join-Path $Folder 'updates.json'), '{"automatic": false}', $Plain)
+
+              $Setup = Start-Process -FilePath $Installer -ArgumentList '/S' -PassThru -Wait
+              if ($Setup.ExitCode -ne 0) { throw "The installer ended with $($Setup.ExitCode)." }
+              Assert-Version
+              $env:HOME = $env:USERPROFILE      # where the app looks for the update choice above
+              Start-Process -FilePath (Join-Path ((Get-Installed).InstallLocation.Trim('"')) 'outlier-desktop.exe')
+
+              $Until = (Get-Date).AddMinutes(5)
+              $Ready = $false
+              while (-not $Ready) {
+                  if ((Get-Date) -gt $Until) { throw 'The app did not become ready in 5 minutes.' }
+                  Start-Sleep -Seconds 2
+                  try { [void](Send-Engine 'GET' '/health'); $Ready = $true } catch { $Ready = $false }
+              }
+              # The app makes this key on this computer, for this computer. It is never shown or written in the report.
+              $Key = [IO.File]::ReadAllText((Join-Path $Folder 'local_api_token')).Trim()
+
+              $Offer = Send-Engine 'GET' '/models'
+              $Picked = 'chosen by hand'
+              if ($Model -eq 'auto') { $Model = $Offer.recommended; $Picked = 'the one the app suggests on this computer' }
+              $Row = @($Offer.models | Where-Object { $_.id -eq $Model })
+              if ($Row.Count -ne 1) { throw "The app does not offer $Model on this computer." }
+              if (-not $Row[0].downloaded) {
+                  [void](Send-Engine 'POST' "/models/$Model/download")
+                  $Until = (Get-Date).AddMinutes(60)
+                  $Done = $false
+                  while (-not $Done) {
+                      if ((Get-Date) -gt $Until) { throw 'The model was still downloading after an hour.' }
+                      Start-Sleep -Seconds 5
+                      $Now = Send-Engine 'GET' '/models/download-status'
+                      if ($Now.status -eq 'error') { throw 'The model download failed.' }
+                      $Done = $Now.status -eq 'done'
+                  }
+              }
+
+              $Cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+              $Ram = [Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+              $Card = (Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }) -join ', '
+              Say "Outlier $Version on Windows, $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm', $Us))Z"
+              Say "$($Cpu.Name.Trim()), $($Cpu.NumberOfCores) cores, $($Cpu.NumberOfLogicalProcessors) threads, $Ram GB memory; graphics: $Card"
+              Say "Model: $Model, $Picked"
+              Say 'A shared server at GitHub, so a real PC can be faster or slower.'
+              Test-Answer 'first question after opening' 4000 1
+              foreach ($N in 1..3) { Test-Answer "short file, about 2 pages ($N)" 4000 (10 + $N) 'On which day of the month is it due?' }
+              foreach ($N in 1..3) { Test-Answer "long file, about 12 pages ($N)" 24000 (20 + $N) 'On which day of the month is it due?' }
+              foreach ($N in 1..3) { Test-Answer "middle file, about 6 pages ($N)" 12000 (30 + $N) }
+              Assert-Version
+              Say 'Finished.'
+          }
+          catch {
+              Say "STOPPED: $($_.Exception.Message)"
+              Write-Host 'stopped'
+              exit 1
+          }
+
+      - name: Add the times to the draft
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          if ($env:DRAFT -notmatch '^windows-speed-[\d.]+$') { throw "Bad draft name." }
+          $times = Join-Path $env:RUNNER_TEMP 'times.txt'
+          if (-not (Test-Path $times)) { throw "Nothing to add." }
+          $draft = gh release view $env:DRAFT -R $env:GITHUB_REPOSITORY --json isDraft --jq .isDraft
+          if ($LASTEXITCODE -ne 0 -or $draft -ne 'true') { throw "That release is not a draft." }
+          $named = Join-Path $env:RUNNER_TEMP "times-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT).txt"
+          Copy-Item $times $named
+          gh release upload $env:DRAFT $named -R $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw "Could not add the file." }
