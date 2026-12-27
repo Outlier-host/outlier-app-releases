@@ -1,0 +1,88 @@
+# Checks that a public llama.cpp build for Windows opens a large public model file and answers one question.
+# It measures no speed.
+name: windows-large-file-check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-large-file-check
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    env:
+      LLAMA_ZIP_URL: "https://github.com/ggml-org/llama.cpp/releases/download/b12193/llama-b12193-bin-win-cpu-x64.zip"
+      LLAMA_ZIP_SHA256: "6d9c0144272ab46b2d49f0404222bc164a375ae2f03c0394f2ea1aa91a0957fa"
+      MODEL_BASE: "https://huggingface.co/unsloth/Qwen3.6-27B-GGUF/resolve/82d411acf4a06cfb8d9b073a5211bf410bfc29bf/"
+      PYTHONUTF8: "1"
+    steps:
+      - name: Load, ask, answer
+        shell: python
+        run: |
+          import ctypes, hashlib, json, os, pathlib, shutil, subprocess, sys, time, urllib.request, zipfile
+          FILES = [("Qwen3.6-27B-Q4_K_M.gguf", 16817244384, "5ed60d0af4650a854b1755bd392f9aef4872643dc25a254bc68043fa638392a0", 45),
+                   ("Qwen3.6-27B-UD-IQ2_XXS.gguf", 9388779744, "968bfc712832031afebec339da3ae61c6822ab9a118e1d72b6be2a7781a96e30", 25)]
+          say = lambda *a: print(time.strftime("%H:%M:%SZ", time.gmtime()), *a, flush=True)
+          class Mem(ctypes.Structure):
+              _fields_ = [("n", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [(x, ctypes.c_ulonglong) for x in
+                          ("total", "free", "ptotal", "pfree", "vtotal", "vfree", "ext")]
+          m = Mem(); m.n = ctypes.sizeof(m); ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+          say(f"memory {m.total/2**30:.1f} GiB, page file limit {m.ptotal/2**30:.1f} GiB")
+          room = {d: shutil.disk_usage(d).free for d in ("C:\\", "D:\\") if os.path.exists(d)}
+          say("free disk", {d: f"{b/1e9:.0f} GB" for d, b in room.items()})
+          work = pathlib.Path(max(room, key=room.get)) / "check"; work.mkdir(exist_ok=True)
+          def fetch(url, to, sha):
+              h = hashlib.sha256()
+              with urllib.request.urlopen(url, timeout=120) as r, open(to, "wb") as f:
+                  while chunk := r.read(1 << 22):
+                      f.write(chunk); h.update(chunk)
+              assert h.hexdigest() == sha, "wrong checksum"
+              say("fetched and checked", to.name, to.stat().st_size)
+          fetch(os.environ["LLAMA_ZIP_URL"], work / "llama.zip", os.environ["LLAMA_ZIP_SHA256"])
+          zipfile.ZipFile(work / "llama.zip").extractall(work / "llama")
+          server = next((work / "llama").rglob("llama-server.exe"))
+          proved = None
+          for name, size, sha, minutes in FILES:
+              if shutil.disk_usage(work).free < size * 1.05:
+                  say("NO ROOM on the disk for", name); continue
+              model = work / name; fetch(os.environ["MODEL_BASE"] + name, model, sha)
+              log = open(work / (name + ".log"), "w+", encoding="utf-8", errors="replace")
+              # mapped from disk (the default), not copied into memory: --no-repack; one short conversation
+              p = subprocess.Popen([str(server), "-m", str(model), "--host", "127.0.0.1", "--port", "8899", "-c", "512", "-np", "1",
+                                    "-b", "64", "-ub", "64", "--no-warmup", "--no-repack", "--jinja"], stdout=log, stderr=subprocess.STDOUT)
+              end = time.time() + minutes * 60; ready = False
+              while time.time() < end and p.poll() is None:
+                  try:
+                      if urllib.request.urlopen("http://127.0.0.1:8899/health", timeout=5).status == 200:
+                          ready = True; break
+                  except Exception:
+                      pass
+                  time.sleep(5)
+              say(name, "LOADED" if ready else f"NOT LOADED, exit {p.poll()}")
+              if ready:
+                  body = {"messages": [{"role": "user", "content": "What is the capital of France? One word."}], "max_tokens": 6,
+                          "temperature": 0, "stream": True, "chat_template_kwargs": {"enable_thinking": False}}
+                  text = ""
+                  try:
+                      req = urllib.request.Request("http://127.0.0.1:8899/v1/chat/completions", data=json.dumps(body).encode(),
+                                                   headers={"Content-Type": "application/json"})
+                      with urllib.request.urlopen(req, timeout=max(60, end - time.time())) as r:
+                          for line in r:
+                              if line.startswith(b"data: {"):
+                                  d = json.loads(line[6:]); d = d["choices"][0]["delta"] if d.get("choices") else {}
+                                  text += (d.get("content") or "") + (d.get("reasoning_content") or "")
+                                  if d: say("so far:", repr(text))
+                              if time.time() > end: say("time is up"); break
+                  except Exception as e:
+                      say("no answer:", type(e).__name__, e)
+                  say(name, "ANSWER:", repr(text))
+                  if "paris" in text.lower(): proved = name
+              if p.poll() is None: p.kill()
+              p.wait(); log.seek(0); lines = log.read().splitlines()
+              keep = [l for l in lines if any(k in l for k in ("general.architecture", "general.name", "file type", "build", "error", "fail", "buffer size", "mmap"))]
+              print("\n".join(keep[:40] + ["..."] + lines[-25:]), flush=True)
+              if proved: break
+              log.close(); model.unlink()
+          say("ANSWERED WITH " + proved if proved else "NO ANSWER"); sys.exit(0 if proved else 1)
