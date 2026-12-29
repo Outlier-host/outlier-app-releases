@@ -34,7 +34,7 @@ permissions:
   contents: write   # a draft release can only be read with this; the results are added to the same draft
 
 concurrency:
-  group: windows-over-old-check-${{ inputs.old_version }}   # one queue for each older version
+  group: windows-over-old-check-${{ inputs.old_version }}-${{ inputs.draft }}   # one queue for each older version and draft
   cancel-in-progress: false
 
 jobs:
